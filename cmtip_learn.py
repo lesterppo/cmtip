@@ -617,6 +617,183 @@ class SelfImprovingBus(CmtipBus):
             ),
         }
 
+    # ─── Checkpoint / Persistence ─────────────────────────────────────
+    def save(self, path: str):
+        """
+        Persist all learned state to disk so it survives restarts.
+
+        Saves:
+          - Adapter weight matrices (one .npy file per adapter pair)
+          - Concept reinforcement counters
+          - Routing optimization state
+          - Learning statistics
+          - Exchange history summary (last N records)
+
+        Args:
+            path: Directory to save checkpoint into (created if missing).
+        """
+        import os, json
+
+        os.makedirs(path, exist_ok=True)
+
+        # 1. Adapter weights — one .npy per (source, target) pair
+        adapters_dir = os.path.join(path, "adapters")
+        os.makedirs(adapters_dir, exist_ok=True)
+        for (src, tgt), adapter in self.adapters.items():
+            safe_name = f"{src}___{tgt}".replace("/", "_").replace("\\", "_")
+            np.save(os.path.join(adapters_dir, f"{safe_name}.npy"), adapter.weight)
+
+        # 2. Concept reinforcement counters
+        cr_state = {
+            "usage_count": dict(self.concept_reinforcement.usage_count),
+            "success_count": dict(self.concept_reinforcement.success_count),
+            "confusion_count": dict(self.concept_reinforcement.confusion_count),
+            "reinforcement_rate": self.concept_reinforcement.reinforcement_rate,
+            "decay_rate": self.concept_reinforcement.decay_rate,
+            "penalty_strength": self.concept_reinforcement.penalty_strength,
+        }
+        with open(os.path.join(path, "concept_reinforcement.json"), "w") as f:
+            json.dump(cr_state, f, indent=2)
+
+        # 3. Routing optimizer state
+        route_state = {
+            "pair_successes": {f"{s}___{t}": v for (s, t), v in
+                               self.routing.pair_successes.items()},
+            "pair_failures": {f"{s}___{t}": v for (s, t), v in
+                              self.routing.pair_failures.items()},
+            "concept_target_scores": {f"{c}___{t}": v for (c, t), v in
+                                      self.routing.concept_target_scores.items()},
+        }
+        with open(os.path.join(path, "routing.json"), "w") as f:
+            json.dump(route_state, f, indent=2)
+
+        # 4. Learning statistics
+        stats = {
+            "total_exchanges": self.total_exchanges,
+            "successful_exchanges": self.successful_exchanges,
+            "online_updates": self.online_updates,
+            "learning_rate": self.learning_rate,
+            "penalty_threshold": self.penalty_threshold,
+        }
+        with open(os.path.join(path, "stats.json"), "w") as f:
+            json.dump(stats, f, indent=2)
+
+        # 5. Exchange history summary (last N records, tensor-free)
+        history_summary = []
+        for rec in self.exchange_history[-50:]:  # keep last 50
+            history_summary.append({
+                "source_id": rec.source_id,
+                "target_id": rec.target_id,
+                "seq_num": rec.seq_num,
+                "timestamp": rec.timestamp,
+                "concept_tags": rec.concept_tags,
+                "target_entropy": rec.target_entropy,
+                "penalty_triggered": rec.penalty_triggered,
+                "success": rec.success,
+                "tensor_norm": float(np.linalg.norm(rec.source_tensor)),
+            })
+        with open(os.path.join(path, "exchange_history.json"), "w") as f:
+            json.dump(history_summary, f, indent=2)
+
+    def load(self, path: str) -> bool:
+        """
+        Restore learned state from a previous checkpoint.
+
+        Args:
+            path: Directory containing a previous save() output.
+
+        Returns:
+            True if checkpoint was loaded successfully, False otherwise.
+        """
+        import os, json
+
+        if not os.path.isdir(path):
+            return False
+
+        try:
+            # 1. Restore adapter weights
+            adapters_dir = os.path.join(path, "adapters")
+            if os.path.isdir(adapters_dir):
+                for fname in os.listdir(adapters_dir):
+                    if not fname.endswith(".npy"):
+                        continue
+                    pair_str = fname[:-4]  # remove .npy
+                    parts = pair_str.split("___", 1)
+                    if len(parts) != 2:
+                        continue
+                    src, tgt = parts
+                    weight = np.load(os.path.join(adapters_dir, fname))
+                    # Reconstruct adapter
+                    adapter = CrossModelAdapter(
+                        source_dim=weight.shape[0],
+                        target_dim=weight.shape[1],
+                        source_model=src,
+                        target_model=tgt,
+                        weight=weight,
+                    )
+                    self.adapters[(src, tgt)] = adapter
+
+            # 2. Restore concept reinforcement
+            cr_path = os.path.join(path, "concept_reinforcement.json")
+            if os.path.isfile(cr_path):
+                with open(cr_path) as f:
+                    cr_state = json.load(f)
+                from collections import defaultdict
+                self.concept_reinforcement.usage_count = defaultdict(
+                    int, cr_state.get("usage_count", {})
+                )
+                self.concept_reinforcement.success_count = defaultdict(
+                    int, cr_state.get("success_count", {})
+                )
+                self.concept_reinforcement.confusion_count = defaultdict(
+                    int, cr_state.get("confusion_count", {})
+                )
+                self.concept_reinforcement.reinforcement_rate = cr_state.get(
+                    "reinforcement_rate", 0.1
+                )
+                self.concept_reinforcement.decay_rate = cr_state.get(
+                    "decay_rate", 0.01
+                )
+                self.concept_reinforcement.penalty_strength = cr_state.get(
+                    "penalty_strength", 0.3
+                )
+
+            # 3. Restore routing optimizer
+            route_path = os.path.join(path, "routing.json")
+            if os.path.isfile(route_path):
+                with open(route_path) as f:
+                    route_state = json.load(f)
+                from collections import defaultdict
+                for k, v in route_state.get("pair_successes", {}).items():
+                    s, t = k.split("___", 1)
+                    self.routing.pair_successes[(s, t)] = v
+                for k, v in route_state.get("pair_failures", {}).items():
+                    s, t = k.split("___", 1)
+                    self.routing.pair_failures[(s, t)] = v
+                for k, v in route_state.get("concept_target_scores", {}).items():
+                    c, t = k.split("___", 1)
+                    self.routing.concept_target_scores[(c, t)] = v
+
+            # 4. Restore learning stats
+            stats_path = os.path.join(path, "stats.json")
+            if os.path.isfile(stats_path):
+                with open(stats_path) as f:
+                    stats = json.load(f)
+                self.total_exchanges = stats.get("total_exchanges", 0)
+                self.successful_exchanges = stats.get("successful_exchanges", 0)
+                self.online_updates = stats.get("online_updates", 0)
+                self.learning_rate = stats.get("learning_rate", self.learning_rate)
+                self.penalty_threshold = stats.get(
+                    "penalty_threshold", self.penalty_threshold
+                )
+
+            return True
+
+        except (OSError, json.JSONDecodeError, ValueError) as e:
+            import logging
+            logging.warning(f"Failed to load checkpoint from {path}: {e}")
+            return False
+
 
 # ═══════════════════════════════════════════════════════════════
 # Self-Improvement Demo

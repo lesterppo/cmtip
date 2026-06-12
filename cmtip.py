@@ -814,6 +814,10 @@ class EmbeddingBackend:
     """
     
     def __init__(self, model_id: str, dim: int):
+        if not isinstance(dim, int):
+            raise TypeError(
+                f"EmbeddingBackend dim must be int, got {type(dim).__name__}: {dim!r}"
+            )
         self.model_id = model_id
         self.dim = dim
     
