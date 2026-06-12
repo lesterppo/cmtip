@@ -38,3 +38,7 @@ Thumbs.db
 *.pem
 credentials*
 secrets*
+
+# Generated protobuf stubs (run scripts/gen_proto.sh to regenerate)
+# cmtip_service_pb2.py
+# cmtip_service_pb2_grpc.py
